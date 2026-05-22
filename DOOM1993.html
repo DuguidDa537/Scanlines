@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Doom 1993 — Minimal Raycaster Demo (Improved)</title>
+    <style>
+        html,body { height:100%; margin:0; background:#000; color:#fff; font-family:Arial,Helvetica,sans-serif; }
+        canvas { display:block; width:100vw; height:100vh; }
+        #hud { position:fixed; left:8px; top:8px; z-index:2; background:rgba(0,0,0,0.4); padding:6px 8px; border-radius:6px; font-size:13px; }
+        #controls { position:fixed; right:8px; top:8px; background:rgba(0,0,0,0.4); padding:6px 8px; border-radius:6px; font-size:13px; }
+        #fps { position:fixed; left:8px; top:56px; z-index:2; background:rgba(0,0,0,0.4); padding:6px 8px; border-radius:6px; font-size:13px; }
+    </style>
+</head>
+<body>
+    <div id="hud">WASD: move • Q/E or ←/→: turn • Shift: run • Click to lock mouse</div>
+    <div id="controls">Mini Doom (no original assets)</div>
+    <div id="fps">FPS: --</div>
+    <canvas id="screen"></canvas>
+
+    <script>
+    // Improved minimal 2D raycaster - optimized for higher FPS
+
+    const canvas = document.getElementById('screen');
+    const ctx = canvas.getContext('2d');
+    let W = canvas.width = innerWidth;
+    let H = canvas.height = innerHeight;
+    // Debounce resize handler to avoid performance issues
+    let resizeTimeout;
+    window.addEventListener('resize', () => {
+        clearTimeout(resizeTimeout);
+        resizeTimeout = setTimeout(() => {
+            W = canvas.width = innerWidth;
+            H = canvas.height = innerHeight;
+            initBuffer();
+        }, 100);
+    });
+
+    // Offscreen buffer: render at limited width and scale to screen for performance
+    let buffer, bctx;
+    // lower max render width for higher FPS on slower machines
+    const MAX_RENDER_W = 360;
+    let RENDER_W = Math.min(MAX_RENDER_W, Math.max(200, Math.floor(W * 0.6)));
+    let ceilingGradient, floorGradient;
+
+    function initBuffer() {
+        RENDER_W = Math.min(MAX_RENDER_W, Math.max(200, Math.floor(W * 0.6)));
+        buffer = document.createElement('canvas');
+        buffer.width = RENDER_W;
+        // reduce buffer height a bit to reduce fill work (still scales up)
+        buffer.height = Math.max(120, Math.floor(H * 0.85));
+        bctx = buffer.getContext('2d');
+
+        // precreate gradients (avoid recreating each frame)
+        ceilingGradient = bctx.createLinearGradient(0,0,0,buffer.height/2);
+        ceilingGradient.addColorStop(0, '#506c9a');
+        ceilingGradient.addColorStop(1, '#10162a');
+        floorGradient = bctx.createLinearGradient(0,buffer.height/2,0,buffer.height);
+        floorGradient.addColorStop(0, '#101214');
+        floorGradient.addColorStop(1, '#000000');
+    }
+    initBuffer();
+
+    // Map (1 = wall, 0 = empty, 2 = different wall)
+    const map = [
+        [1,1,1,1,1,1,1,1,1,1,1,1],
+        [1,0,0,0,0,0,0,0,0,0,0,1],
+        [1,0,0,1,1,0,0,1,1,0,0,1],
+        [1,0,0,1,0,0,0,0,1,0,0,1],
+        [1,0,0,1,0,1,1,0,1,0,0,1],
+        [1,0,0,0,0,0,0,0,0,0,2,1],
+        [1,0,1,1,1,0,1,1,1,0,0,1],
+        [1,0,0,0,0,0,0,0,0,0,0,1],
+        [1,1,1,1,1,1,1,1,1,1,1,1]
+    ];
+    const MAP_W = map[0].length, MAP_H = map.length;
+    const TILE = 64; // pixels per tile for original coordinates
+
+    // Player (positions stored in pixels)
+    const player = { x: TILE*2.5, y: TILE*2.5, dir: 0.8, fov: Math.PI/3, speed: 120 };
+
+    // Simple sprite (enemy)
+    const sprites = [{ x: TILE*10.5, y: TILE*5.5, size: 32, alive:true }];
+
+    // Input
+    const keys = {};
+    window.addEventListener('keydown', e=> keys[e.key.toLowerCase()] = true);
+    window.addEventListener('keyup', e=> keys[e.key.toLowerCase()] = false);
+    window.addEventListener('blur', ()=> { for(let k in keys) keys[k]=false; });
+
+    // Pointer lock
+    let pointerLocked = false;
+    const screen = canvas;
+    screen.onclick = ()=> screen.requestPointerLock?.();
+    document.addEventListener('pointerlockchange', ()=> pointerLocked = document.pointerLockElement === screen);
+    document.addEventListener('mousemove', e=> { if(pointerLocked) player.dir += e.movementX * 0.002; });
+
+    // Helpers
+    function isWallPixel(xpx, ypx) {
+        const mx = Math.floor(xpx / TILE);
+        const my = Math.floor(ypx / TILE);
+        return map[my] && map[my][mx] > 0;
+    }
+
+    // Minimap draw
+    function drawMinimap(ctxDraw) {
+        const scale = 6;
+        const mmw = MAP_W * scale;
+        const mmh = MAP_H * scale;
+        ctxDraw.save();
+        ctxDraw.globalAlpha = 0.95;
+        ctxDraw.translate(8, H - mmh - 8);
+        ctxDraw.fillStyle = 'rgba(0,0,0,0.6)';
+        ctxDraw.fillRect(-4,-4,mmw+8,mmh+8);
+        for(let y=0;y<MAP_H;y++){
+            for(let x=0;x<MAP_W;x++){
+                ctxDraw.fillStyle = map[y][x] > 0 ? '#888' : '#222';
+                ctxDraw.fillRect(x*scale, y*scale, scale-1, scale-1);
+            }
+        }
+        // player
+        ctxDraw.fillStyle = '#ff0';
+        ctxDraw.beginPath();
+        ctxDraw.arc(player.x / TILE * scale, player.y / TILE * scale, 3,0,Math.PI*2);
+        ctxDraw.fill();
+        ctxDraw.strokeStyle = '#ff0';
+        ctxDraw.beginPath();
+        ctxDraw.moveTo(player.x / TILE * scale, player.y / TILE * scale);
+        ctxDraw.lineTo((player.x + Math.cos(player.dir)*20) / TILE * scale, (player.y + Math.sin(player.dir)*20) / TILE * scale);
+        ctxDraw.stroke();
+        // sprites
+        ctxDraw.fillStyle = '#f55';
+        for(const s of sprites){
+            if(!s.alive) continue;
+            ctxDraw.fillRect(s.x / TILE * scale - 2, s.y / TILE * scale - 2, 4, 4);
+        }
+        ctxDraw.restore();
+    }
+
+    // color helpers - avoid parsing strings at runtime
+    const TILE_COLORS = {
+        1: [170,51,51],
+        2: [51,68,102]
+    };
+    function shadeRGB(baseRgb, shadeFactor, delta=0) {
+        const r = clamp(Math.floor(baseRgb[0] * shadeFactor) + delta, 0, 255);
+        const g = clamp(Math.floor(baseRgb[1] * shadeFactor) + delta, 0, 255);
+        const b = clamp(Math.floor(baseRgb[2] * shadeFactor) + delta, 0, 255);
+        return `rgba(${r},${g},${b},1)`;
+    }
+    function clamp(v,a,b){ return v<a?a:v>b?b:v; }
+
+    // Raycaster
+    function castRays() {
+        const cols = buffer.width;
+        // camera plane perpendicular to direction, scaled by tan(fov/2)
+        const dirX = Math.cos(player.dir), dirY = Math.sin(player.dir);
+        const planeScale = Math.tan(player.fov/2);
+        const planeX = -dirY * planeScale, planeY = dirX * planeScale;
+
+        // background ceiling/floor (one pass) - use precreated gradients
+        bctx.fillStyle = ceilingGradient;
+        bctx.fillRect(0,0,cols, Math.floor(buffer.height/2));
+        bctx.fillStyle = floorGradient;
+        bctx.fillRect(0, Math.floor(buffer.height/2), cols, Math.floor(buffer.height/2));
+
+        // precompute player pos in map units
+        const posX = player.x / TILE, posY = player.y / TILE;
+
+        for(let xCol=0; xCol<cols; xCol++) {
+            const cameraX = 2 * xCol / cols - 1; // -1..1
+            const rayDirX = dirX + planeX * cameraX;
+            const rayDirY = dirY + planeY * cameraX;
+
+            // position in map units (tiles)
+            let mapX = Math.floor(posX);
+            let mapY = Math.floor(posY);
+
+            const deltaDistX = Math.abs(1 / (rayDirX || 1e-9));
+            const deltaDistY = Math.abs(1 / (rayDirY || 1e-9));
+            let stepX, stepY;
+            let sideDistX, sideDistY;
+
+            if (rayDirX < 0) {
+                stepX = -1;
+                sideDistX = (posX - mapX) * deltaDistX;
+            } else {
+                stepX = 1;
+                sideDistX = (mapX + 1 - posX) * deltaDistX;
+            }
+            if (rayDirY < 0) {
+                stepY = -1;
+                sideDistY = (posY - mapY) * deltaDistY;
+            } else {
+                stepY = 1;
+                sideDistY = (mapY + 1 - posY) * deltaDistY;
+            }
+
+            // DDA
+            let hit = false, side = 0;
+            while(!hit) {
+                if (sideDistX < sideDistY) {
+                    sideDistX += deltaDistX;
+                    mapX += stepX;
+                    side = 0;
+                } else {
+                    sideDistY += deltaDistY;
+                    mapY += stepY;
+                    side = 1;
+                }
+                if(mapY<0 || mapY>=MAP_H || mapX<0 || mapX>=MAP_W) { hit = true; break; }
+                if(map[mapY][mapX] > 0) hit = true;
+            }
+
+            // perpendicular distance (in map units)
+            let perpWallDist;
+            if (!hit) perpWallDist = 1e6;
+            else perpWallDist = (side === 0) ? (sideDistX - deltaDistX) : (sideDistY - deltaDistY);
+
+            const dist = Math.max(perpWallDist, 1e-6);
+
+            // line height (screen-space) - scale to buffer height
+            const lineHeight = Math.min(buffer.height*2, Math.floor(buffer.height / dist));
+            const drawStart = Math.max(0, Math.floor(buffer.height/2 - lineHeight/2));
+            const drawEnd = Math.min(buffer.height, Math.floor(buffer.height/2 + lineHeight/2));
+
+            // tile type
+            const tile = (map[mapY] && map[mapY][mapX]) || 0;
+            // simple shading: darker on Y-sides and with distance
+            const baseShade = Math.max(0.15, 1 - dist/12);
+            const sideShade = side === 1 ? 0.7 : 1.0;
+            const shade = baseShade * sideShade;
+
+            // compute base color without string parsing
+            let baseRgb = TILE_COLORS[tile] || [0,0,0];
+
+            // draw wall column (1px wide in buffer)
+            // solid fill first (faster), then optional stripes
+            bctx.fillStyle = shadeRGB(baseRgb, shade, 0);
+            bctx.fillRect(xCol, drawStart, 1, drawEnd - drawStart);
+
+            // optional simple faux texture: vertical stripes using x coordinate of hit
+            if (tile === 1 || tile === 2) {
+                let wallX;
+                if (side === 0) {
+                    wallX = (posY + perpWallDist * rayDirY) % 1;
+                } else {
+                    wallX = (posX + perpWallDist * rayDirX) % 1;
+                }
+                // wider stripes to reduce draw calls
+                const stripeWidth = Math.max(2, Math.floor(6 * (0.5 + (1 - Math.min(dist,6))/6)));
+                for (let yy = drawStart; yy < drawEnd; yy += stripeWidth) {
+                    const idx = ((Math.floor((yy - drawStart)/stripeWidth) + Math.floor(wallX*4)) % 2);
+                    const delta = idx ? -12 : 12;
+                    bctx.fillStyle = shadeRGB(baseRgb, shade, delta);
+                    bctx.fillRect(xCol, yy, 1, Math.min(stripeWidth, drawEnd - yy));
+                }
+            }
+        }
+
+        // copy buffer scaled to main canvas
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(buffer, 0, 0, W, H);
+    }
+
+    // Movement and collision
+    function movePlayer(dt) {
+        const forward = keys['w'] ? 1 : keys['s'] ? -1 : 0;
+        const strafe = keys['d'] ? 1 : keys['a'] ? -1 : 0;
+        const turn = (keys['arrowleft'] || keys['q']) ? -1 : (keys['arrowright'] || keys['e']) ? 1 : 0;
+        const run = keys['shift'] ? 1.8 : 1.0;
+        player.dir += turn * dt * 2.5;
+        let moveStep = dt * player.speed * run;
+        const dx = Math.cos(player.dir) * forward * moveStep + Math.cos(player.dir+Math.PI/2) * strafe * moveStep;
+        const dy = Math.sin(player.dir) * forward * moveStep + Math.sin(player.dir+Math.PI/2) * strafe * moveStep;
+        const nx = player.x + dx;
+        const ny = player.y + dy;
+        // simple circle collision radius
+        const radius = 10;
+        if(!isWallPixel(nx + Math.sign(dx)*radius, player.y)) player.x = nx;
+        if(!isWallPixel(player.x, ny + Math.sign(dy)*radius)) player.y = ny;
+    }
+
+    // Main loop + FPS
+    let last = performance.now();
+    let fpsLast = performance.now();
+    let frames = 0;
+    function loop(now) {
+        const dt = Math.min(0.05, (now - last) / 1000);
+        last = now;
+
+        movePlayer(dt);
+
+        // clear main canvas (background will be painted by image)
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0,0,W,H);
+
+        // cast rays into buffer and blit
+        castRays();
+
+        // draw HUD items on top (minimap, crosshair, fps)
+        drawMinimap(ctx);
+        // crosshair
+        ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+        ctx.beginPath();
+        ctx.moveTo(W/2 - 8, H/2); ctx.lineTo(W/2 + 8, H/2);
+        ctx.moveTo(W/2, H/2 - 8); ctx.lineTo(W/2, H/2 + 8);
+        ctx.stroke();
+
+        // FPS
+        frames++;
+        if (now - fpsLast >= 500) {
+            const fps = Math.round((frames * 1000) / (now - fpsLast));
+            document.getElementById('fps').textContent = `FPS: ${fps}`;
+            fpsLast = now;
+            frames = 0;
+        }
+
+        requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+    </script>
+</body>
+</html>
